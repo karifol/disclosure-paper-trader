@@ -1,0 +1,148 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  disclosure-paper-trader: one Lightsail instance (Tokyo) running cron jobs,
+  an S3 bucket for nightly backups and the dashboard, and an IAM user that can
+  only touch that bucket. Deploy with `sam deploy` (see infra/README.md).
+
+Parameters:
+  InstanceName:
+    Type: String
+    Default: dpt
+  AvailabilityZone:
+    Type: String
+    Default: ap-northeast-1a
+  BundleId:
+    Type: String
+    Default: micro_3_0
+    Description: >
+      Lightsail plan. 1 GB RAM Linux plan with IPv4 ($7/month). Check current ids with
+      `aws lightsail get-bundles --region ap-northeast-1`.
+  BlueprintId:
+    Type: String
+    Default: ubuntu_24_04
+    Description: OS image. Check with `aws lightsail get-blueprints --region ap-northeast-1`.
+  SshAllowedCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Where SSH (22) may come from. Narrow this to your own IP if you can.
+  SnapshotTimeOfDayUtc:
+    Type: String
+    Default: "18:00"
+    Description: Daily automatic snapshot time in UTC ("18:00" = 03:00 JST).
+  BackupRetentionDays:
+    Type: Number
+    Default: 365
+
+Resources:
+  Instance:
+    Type: AWS::Lightsail::Instance
+    Properties:
+      InstanceName: !Ref InstanceName
+      AvailabilityZone: !Ref AvailabilityZone
+      BlueprintId: !Ref BlueprintId
+      BundleId: !Ref BundleId
+      AddOns:
+        - AddOnType: AutoSnapshot
+          Status: Enabled
+          AutoSnapshotAddOnRequest:
+            SnapshotTimeOfDay: !Ref SnapshotTimeOfDayUtc
+      Networking:
+        Ports:
+          - Protocol: tcp
+            FromPort: 22
+            ToPort: 22
+            Cidrs:
+              - !Ref SshAllowedCidr
+            CidrListAliases:
+              - lightsail-connect
+      UserData: |
+        #!/bin/bash
+        # First boot only: timezone and the packages setup.sh needs.
+        timedatectl set-timezone Asia/Tokyo
+        apt-get update
+        apt-get install -y python3-venv python3-pip sqlite3 git unzip curl
+      Tags:
+        - Key: app
+          Value: disclosure-paper-trader
+
+  StaticIp:
+    Type: AWS::Lightsail::StaticIp
+    Properties:
+      StaticIpName: !Sub "${InstanceName}-ip"
+      AttachedTo: !Ref Instance
+
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-db-backups
+            Status: Enabled
+            Prefix: db/
+            ExpirationInDays: !Ref BackupRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+      Tags:
+        - Key: app
+          Value: disclosure-paper-trader
+
+  # Lightsail instances cannot assume IAM roles, so the instance uses an access
+  # key for a user that can only read/write this one bucket.
+  BackupUser:
+    Type: AWS::IAM::User
+    Properties:
+      Policies:
+        - PolicyName: dpt-backup-bucket-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !GetAtt BackupBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub "${BackupBucket.Arn}/*"
+
+  BackupUserKey:
+    Type: AWS::IAM::AccessKey
+    Properties:
+      UserName: !Ref BackupUser
+
+  # The secret key is kept in Secrets Manager (not in outputs or user data).
+  BackupUserKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Access key for the dpt instance to reach the backup bucket
+      SecretString: !Sub |
+        {"AWS_ACCESS_KEY_ID":"${BackupUserKey}","AWS_SECRET_ACCESS_KEY":"${BackupUserKey.SecretAccessKey}"}
+
+Outputs:
+  InstanceName:
+    Value: !Ref Instance
+  StaticIpAddress:
+    Description: SSH to ubuntu@<this address>
+    Value: !GetAtt StaticIp.IpAddress
+  BackupBucketName:
+    Description: Put this in DPT_S3_BUCKET in /etc/dpt/env
+    Value: !Ref BackupBucket
+  BackupKeySecretArn:
+    Description: Read with `aws secretsmanager get-secret-value --secret-id <arn>`
+    Value: !Ref BackupUserKeySecret

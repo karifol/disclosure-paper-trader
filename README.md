@@ -35,27 +35,46 @@ LLM（Claude）が日本株の決算短信・業績修正を読んで判断し�
 
 ## AWS（Lightsail）への構築
 
-1. **Lightsail インスタンス**: 東京リージョン、Linux / Ubuntu 24.04 LTS、1GB プラン（月 7 ドル）。
-   AWS CLI の場合（バンドル ID は `aws lightsail get-bundles` で確認）:
-   ```bash
-   aws lightsail create-instances --region ap-northeast-1 --instance-names dpt \
-     --availability-zone ap-northeast-1a --blueprint-id ubuntu_24_04 --bundle-id <1GBのバンドルID>
-   ```
-   ファイアウォールは SSH（22）だけ開ければ十分です。
-2. **S3 バケット**（東京リージョン）を作り、`deploy/iam-policy.json` のバケット名を書き換えて、
-   そのバケットだけ触れる IAM ユーザーを作成し、アクセスキーを発行します。
-3. インスタンスに SSH して、このリポジトリを `/opt/dpt` に置きます（private リポジトリなので、
-   読み取り専用の Deploy key か fine-grained token を使います）。
-   ```bash
-   sudo git clone https://github.com/karifol/disclosure-paper-trader /opt/dpt
-   sudo bash /opt/dpt/deploy/setup.sh
-   ```
-4. `/etc/dpt/env` に J-Quants の API キー、Anthropic の API キー、S3 の情報を記入します（`deploy/env.example` 参照）。
-5. 動作確認:
-   ```bash
-   sudo -u dpt bash -c 'set -a; source /etc/dpt/env; /opt/dpt/.venv/bin/python -m dpt status'
-   tail -f /var/log/dpt/poll.log
-   ```
+AWS のリソースは [AWS SAM](https://docs.aws.amazon.com/serverless-application-model/) のテンプレート
+`infra/template.yaml` で管理します。作られるのは次のとおりです。
+
+| リソース | 内容 |
+| --- | --- |
+| Lightsail インスタンス | 東京、Ubuntu 24.04、1GB プラン。SSH（22）だけ開放。毎日自動スナップショット |
+| Lightsail 静的 IP | 再起動しても変わらない SSH 先 |
+| S3 バケット | 毎晩のバックアップとダッシュボード。非公開・暗号化・バージョニング有効。スタックを消しても残る |
+| IAM ユーザーとアクセスキー | 上の S3 バケットだけ読み書きできる。Lightsail は IAM ロールを使えないため |
+| Secrets Manager | 上のアクセスキーを保管（月 0.4 ドル程度） |
+
+### 1. デプロイ（自分の PC で）
+AWS CLI と SAM CLI を入れ、AWS の認証を済ませてから:
+```bash
+cd infra
+# 初回だけ、プランと OS イメージの ID が今も有効か確認（違えば --parameter-overrides で指定）
+aws lightsail get-bundles --region ap-northeast-1 --query "bundles[?ramSizeInGb==\`1.0\`].[bundleId,price]"
+aws lightsail get-blueprints --region ap-northeast-1 --query "blueprints[?contains(blueprintId,'ubuntu')].blueprintId"
+sam deploy                      # 設定は samconfig.toml。変更内容を確認してから y
+./print-env.sh                  # /etc/dpt/env に書く S3 とアクセスキーの行を表示
+```
+SSH 元を自分の IP に絞るときは `sam deploy --parameter-overrides SshAllowedCidr=203.0.113.4/32`。
+変更はテンプレートを直して `sam deploy` し直すだけです。
+
+### 2. インスタンスの初期設定
+Lightsail のコンソールからデフォルト鍵を落とすか、ブラウザの SSH で接続し:
+```bash
+# private リポジトリなので、読み取り専用の Deploy key か fine-grained token で clone
+sudo git clone https://github.com/karifol/disclosure-paper-trader /opt/dpt
+sudo bash /opt/dpt/deploy/setup.sh
+sudo nano /etc/dpt/env          # print-env.sh の出力と、J-Quants・Anthropic の API キーを記入
+```
+
+### 3. 動作確認
+```bash
+sudo -u dpt bash -c 'set -a; source /etc/dpt/env; /opt/dpt/.venv/bin/python -m dpt status'
+tail -f /var/log/dpt/poll.log
+```
+ダッシュボードは S3 の `report/index.html` です（非公開）。手元で
+`aws s3 presign s3://<バケット>/report/index.html --expires-in 3600` を実行すると 1 時間有効な URL が出ます。
 
 更新するとき: `cd /opt/dpt && sudo git pull && sudo /opt/dpt/.venv/bin/pip install -q /opt/dpt`
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-time setup on a fresh Lightsail instance (Ubuntu 24.04 LTS). Run as root:
+# One-time setup on the Lightsail instance created by infra/template.yaml. Run as root:
 #   sudo bash /opt/dpt/deploy/setup.sh
 set -euo pipefail
 
