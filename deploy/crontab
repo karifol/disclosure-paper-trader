@@ -1,0 +1,11 @@
+# dpt schedule (server timezone: Asia/Tokyo). Installed by deploy/setup.sh.
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+# Fetch new disclosures and decide on them, every 5 minutes.
+*/5 * * * *  dpt  /opt/dpt/deploy/run.sh poll
+# Fix the day's orders before the 09:00 opening auction.
+0 8 * * 1-5  dpt  /opt/dpt/deploy/run.sh orders
+# Fill at the open, mark to market, rebuild the dashboard (daily bars are out by then).
+30 18 * * 1-5 dpt /opt/dpt/deploy/run.sh eod
+# Back up to S3 and publish the dashboard.
+15 23 * * *  dpt  /opt/dpt/deploy/backup.sh
