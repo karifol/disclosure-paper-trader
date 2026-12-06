@@ -1,7 +1,8 @@
-__pycache__/
 *.egg-info/
-.venv/
-.pytest_cache/
-data/
 *.sqlite3*
 .env
+.pytest_cache/
+.venv/
+__pycache__/
+data/
+local/env
