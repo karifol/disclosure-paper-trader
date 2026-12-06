@@ -46,6 +46,31 @@ AWS のリソースは [AWS SAM](https://docs.aws.amazon.com/serverless-applicat
 | IAM ユーザーとアクセスキー | 上の S3 バケットだけ読み書きできる。Lightsail は IAM ロールを使えないため |
 | Secrets Manager | 上のアクセスキーを保管（月 0.4 ドル程度） |
 
+### 構成図
+
+```mermaid
+flowchart LR
+  subgraph AWS["AWS 東京リージョン（infra/template.yaml を SAM でデプロイ）"]
+    LS["Lightsail インスタンス 1GB<br/>cron: 5分ごと 開示取得→Claude判断<br/>8:00 注文確定 / 18:30 約定・評価<br/>SQLite 台帳・PDF<br/>静的IP・毎日自動スナップショット"]
+    S3[("S3 バケット<br/>非公開・暗号化・バージョニング<br/>バックアップ / ダッシュボード")]
+    IAM["IAM ユーザー<br/>S3 だけ読み書き可"]
+    SM["Secrets Manager<br/>IAM ユーザーのアクセスキー"]
+    LS -- "毎晩バックアップ" --> S3
+    IAM -. "権限" .-> S3
+    SM -. "キーを保管" .-> IAM
+  end
+  JQ["J-Quants API<br/>TDnet 開示・株価・財務"]
+  AN["Anthropic API<br/>Claude Opus 5.5"]
+  GH["GitHub<br/>コード・台帳ハッシュ"]
+  YOU["あなたの PC<br/>sam deploy / SSH / ブラウザ"]
+  LS --> JQ
+  LS --> AN
+  LS --> GH
+  YOU -- "SSH" --> LS
+  YOU -- "presigned URL で閲覧" --> S3
+  YOU -- "print-env.sh" --> SM
+```
+
 ### 1. デプロイ（自分の PC で）
 AWS CLI と SAM CLI を入れ、AWS の認証を済ませてから:
 ```bash
