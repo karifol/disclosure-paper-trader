@@ -1,5 +1,6 @@
 """Command line entry point. Each command is one step that cron runs.
 
+  dpt tick                 do whatever is due now, catching up after boot (every 5 min, local PC)
   dpt poll                 fetch new disclosures, then decide on them   (every 5 min)
   dpt orders [--date D]    place market-on-open orders for D            (08:00 JST)
   dpt eod [--date D]       fill D's orders at the open, mark to market  (after 18:00 JST)
@@ -36,6 +37,7 @@ def _trader(s: config.Settings, with_agent: bool = False) -> Trader:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="dpt")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("tick")
     sub.add_parser("poll")
     for name in ("orders", "eod"):
         p = sub.add_parser(name)
@@ -78,7 +80,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     d = parse_date(args.date) if getattr(args, "date", None) else now_jst().date()
-    if args.cmd == "poll":
+    if args.cmd == "tick":
+        t = _trader(s, with_agent=True)
+        out = t.tick()
+        logging.info("tick: %d new, %d decisions, orders %s, eod %s", out["new_disclosures"],
+                     out["decisions"], [(o["code"], o["side"], o["qty"]) for o in out["orders"]],
+                     [r["date"] for r in out["eod"]])
+        if out["eod"]:
+            render(t.db, s.initial_cash, s.data_dir / "report")
+    elif args.cmd == "poll":
         t = _trader(s, with_agent=True)
         n_new = t.watch()
         n_dec = t.decide_pending()

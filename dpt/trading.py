@@ -9,7 +9,7 @@ import math
 import re
 from datetime import date, datetime, timedelta
 
-from .agent import PROMPT_VERSION, Agent, DecisionInput
+from .agent import PROMPT_VERSION, Agent, DecisionInput, UsageLimited
 from .config import Settings
 from .db import DB
 from .jquants import MarketData
@@ -20,6 +20,8 @@ from .timeutil import JST, at_jst, now_jst, parse_date
 log = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 3
+MARKET_OPEN = "09:00"
+EOD_TIME = "18:30"   # J-Quants daily bars are out by then
 
 
 class Trader:
@@ -64,20 +66,27 @@ class Trader:
 
     # ------------------------------------------------------------------ 1. watch
     def watch(self) -> int:
-        """Fetch new disclosures for yesterday and today. Returns the number stored."""
+        """Fetch new disclosures since the last poll (up to 7 days back). Returns rows stored.
+
+        The PC may have been off; every day since the last poll is fetched so the
+        gap is recorded. Disclosures found too late to trade are marked by decide_pending.
+        """
         now = self.clock()
+        today = now.date()
+        last = self.db.get("last_watch_date")
+        start = max(parse_date(last), today - timedelta(days=7)) if last else today
         stored = 0
-        for d in (now.date() - timedelta(days=1), now.date()):
+        d = start
+        while d <= today:
             key = f"td_cursor:{d.isoformat()}"
-            cursor = self.db.get(key)
-            if d < now.date() and cursor is None:
-                continue  # never polled that day; don't backfill from a fresh install
-            records, next_cursor = self.md.td_list(d.isoformat(), cursor)
+            records, next_cursor = self.md.td_list(d.isoformat(), self.db.get(key))
             uni = self.universe(d) if records else set()
             for r in records:
                 stored += self._store_disclosure(r, uni, now)
             if next_cursor:
                 self.db.set(key, next_cursor)
+            d += timedelta(days=1)
+        self.db.set("last_watch_date", today.isoformat())
         return stored
 
     def _store_disclosure(self, r: dict, universe: set[str], now: datetime) -> int:
@@ -135,7 +144,21 @@ class Trader:
         rows.sort(key=lambda r: -rank.get(r["code"], 0.0))
         done = 0
         spend = self.month_spend_usd()
+        now = self.clock()
+        cal = self.calendar(now.date()) if rows else None
         for row in rows[:limit]:
+            deadline = self.order_deadline(row, cal)
+            if deadline is not None and now >= deadline:
+                # Found after the order cutoff it belonged to (the PC was off, or a
+                # backlog). Deciding now could use news of the market's reaction, so
+                # it is recorded as missed and not traded or evaluated.
+                with self.db.conn:
+                    self.db.conn.execute(
+                        "UPDATE disclosures SET processed=-3, error=? WHERE disc_no=?",
+                        (f"missed: found after the {deadline:%Y-%m-%d %H:%M} order cutoff",
+                         row["disc_no"]),
+                    )
+                continue
             if spend >= self.s.monthly_budget_usd:
                 with self.db.conn:
                     self.db.conn.execute(
@@ -146,6 +169,11 @@ class Trader:
             try:
                 spend += self._decide_one(row)
                 done += 1
+            except UsageLimited as exc:
+                # Plan limit reached: leave the rest pending for a later tick. Anything
+                # that passes its order cutoff meanwhile becomes "missed" above.
+                log.warning("usage limit reached, pausing decisions: %s", exc)
+                break
             except Exception as exc:  # keep going; retry on a later run
                 log.exception("decision failed for %s", row["disc_no"])
                 attempts = row["attempts"] + 1
@@ -156,6 +184,20 @@ class Trader:
                          row["disc_no"]),
                     )
         return done
+
+    def order_deadline(self, row: dict, cal: Calendar | None) -> datetime | None:
+        """Cutoff of the first opening auction the disclosure could be traded at."""
+        if cal is None:
+            return None
+        try:
+            disclosed = datetime.fromisoformat(
+                f"{row['disc_date']}T{row.get('disc_time') or '00:00'}").replace(tzinfo=JST)
+        except (TypeError, ValueError):
+            return None
+        d = disclosed.date()
+        if not (cal.is_trading_day(d) and disclosed < at_jst(d, self.s.order_cutoff)):
+            d = cal.next_trading_day(d)
+        return at_jst(d, self.s.order_cutoff)
 
     def _fetch_pdf(self, disc_no: str) -> tuple[bytes | None, str | None]:
         for docs, field in (("s", "summaryPdf"), ("g", "pdf")):
@@ -236,6 +278,13 @@ class Trader:
             return []
         done_key = f"orders_placed:{trade_date.isoformat()}"
         if self.db.get(done_key):
+            return []
+        if self.clock() >= at_jst(trade_date, MARKET_OPEN):
+            # The PC was off through the cutoff: that session's opening auction is gone.
+            self.db.append("missed_session", trade_date.isoformat(),
+                           {"trade_date": trade_date.isoformat(),
+                            "reason": "orders not placed before the open"})
+            self.db.set(done_key, "missed")
             return []
         cutoff = at_jst(trade_date, self.s.order_cutoff)
         prev_day = cal.prev_trading_day(trade_date)
@@ -413,9 +462,50 @@ class Trader:
         cal = self.calendar(d)
         if not cal.is_trading_day(d):
             return None
+        if not self.bars_on(d):
+            return None  # J-Quants has not published this day's bars yet
         self.fill(d)
         self.apply_corporate_actions(d)
         return self.mark(d)
+
+
+    def catch_up_eod(self) -> list[dict]:
+        """Run end_of_day for every trading day since the last one processed."""
+        now = self.clock()
+        cal = self.calendar(now.date())
+        last_done = self.db.get("last_eod_date")
+        upto = now.date() if now >= at_jst(now.date(), EOD_TIME) else now.date() - timedelta(days=1)
+        if last_done:
+            last = parse_date(last_done)
+        else:
+            # Fresh install: nothing before the previous trading day can hold orders.
+            # Persist the start so that a day whose bars are late is not skipped later.
+            last = cal.prev_trading_day(now.date())
+            self.db.set("last_eod_date", last.isoformat())
+        rows = []
+        day = last + timedelta(days=1)
+        while day <= upto:
+            if cal.is_trading_day(day):
+                row = self.end_of_day(day)
+                if row is None:
+                    break  # daily bars not published yet; retry on a later tick
+                rows.append(row)
+                self.db.set("last_eod_date", day.isoformat())
+            day += timedelta(days=1)
+        return rows
+
+    def tick(self) -> dict:
+        """Do whatever is due now. Safe to run every few minutes and right after boot."""
+        now = self.clock()
+        out = {"new_disclosures": self.watch(), "decisions": 0, "orders": [], "eod": []}
+        if self.agent is not None:
+            out["decisions"] = self.decide_pending()
+        cal = self.calendar(now.date())
+        if cal.is_trading_day(now.date()) and \
+                at_jst(now.date(), self.s.order_cutoff) <= now < at_jst(now.date(), MARKET_OPEN):
+            out["orders"] = self.place_orders(now.date())
+        out["eod"] = self.catch_up_eod()
+        return out
 
 
 def today_jst() -> date:

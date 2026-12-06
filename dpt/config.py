@@ -21,7 +21,7 @@ class Settings:
     # LLM
     model: str = field(default_factory=lambda: _env("DPT_MODEL", "claude-opus-5-5"))
     effort: str = field(default_factory=lambda: _env("DPT_EFFORT", "medium"))
-    agent_mode: str = field(default_factory=lambda: _env("DPT_AGENT", "claude"))  # claude | stub
+    agent_mode: str = field(default_factory=lambda: _env("DPT_AGENT", "claude"))  # claude (API) | claude-code (claude -p) | stub
     # Stop making decisions for the rest of the calendar month once estimated
     # LLM spend reaches this (USD). Max-plan API credits are $100/month.
     monthly_budget_usd: float = field(

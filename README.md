@@ -8,7 +8,7 @@ LLM（Claude）が日本株の決算短信・業績修正を読んで判断し�
 
 | 時刻 | コマンド | 内容 |
 | --- | --- | --- |
-| 5分ごと | `dpt poll` | J-Quants の TDnet アドオンから新着開示を取得し、対象の開示を Claude が判断 |
+| 5分ごと | `dpt tick`（PC 版）/ `dpt poll`（AWS 版） | J-Quants の TDnet アドオンから新着開示を取得し、対象の開示を Claude が判断 |
 | 8:00 | `dpt orders` | 前日 8:00〜当日 8:00 の判断を、当日の寄付成行注文にする |
 | 18:30 | `dpt eod` | 当日の始値で約定、株式分割の反映、評価額の記録、ダッシュボード更新 |
 | 23:15 | `deploy/backup.sh` | SQLite・PDF・ダッシュボードを S3 へ、台帳の最終ハッシュを記録 |
@@ -33,7 +33,60 @@ LLM（Claude）が日本株の決算短信・業績修正を読んで判断し�
 `dpt verify` で検証、`dpt head` で最終ハッシュを出力します。毎晩のハッシュを Git などに残しておけば、
 後から判断を書き換えていないことを示せます。
 
-## AWS（Lightsail）への構築
+## まずは自分の PC で動かす（検証版）
+
+いまは AWS を保留にし、Windows PC 上で Claude Code のヘッドレス実行（`claude -p`）を使って判断します。
+Claude のプラン（Max）にログインした Claude Code を使うので、API キーは不要です。PC が起きている間だけ動きます。
+
+### 仕組み
+- タスクスケジューラが 5 分ごとと、ログオン時に `dpt tick` を 1 回実行します（`local/windows/register-task.ps1`）。
+- `dpt tick` は「いまやるべきこと」を全部やり、PC が止まっていた分も追いつきます。
+  - 前回から今日までの開示を取得（最大 7 日さかのぼる）
+  - 未判断の開示を Claude に判断させる
+  - 8:00〜9:00 の間なら当日の寄付注文を確定
+  - 終わった営業日の約定・評価を、日足が出ている日まで順に処理
+- 判断は `claude -p` を空の作業フォルダで実行し、使えるツールは Read（開示 PDF）・WebSearch・WebFetch だけです。
+  判断時刻より前の報道や市場予想を検索させ、使った記事の URL と公開日時を `sources` として台帳に残します。
+
+### 取りこぼしの扱い
+| 状況 | 扱い |
+| --- | --- |
+| 開示を、その開示が対象の注文締切（翌営業日 8:00）より前に見つけた | 通常どおり判断 |
+| 締切を過ぎてから見つけた（PC が止まっていた） | **判断しない**（`processed=-3`）。後から検索すると株価の反応を知ってしまうため |
+| 9:00 までに注文確定できなかった日 | その日の注文はなし（台帳に `missed_session`）。翌日以降に持ち越さない |
+| 約定・評価 | 後からでも日足で正しく計算できるので、起動時にまとめて処理 |
+| プランの使用上限に達した | その回の判断を止め、次の tick で再開。締切を過ぎたものは上の「判断しない」になる |
+
+### セットアップ（Windows）
+1. Python 3.11 以上と Claude Code（ネイティブ版）を入れ、`claude` で一度ログインしておく。
+2. PowerShell で:
+   ```powershell
+   git clone https://github.com/karifol/disclosure-paper-trader
+   cd disclosure-paper-trader
+   py -m venv .venv; .venv\Scripts\pip install -e .
+   copy local\env.example local\env   # J-Quants のキーを書く。試すだけなら DPT_AGENT=stub
+   powershell -ExecutionPolicy Bypass -File local\windows\register-task.ps1
+   ```
+3. ログは `data\logs\tick-YYYY-MM.log`、ダッシュボードは `data\report\index.html`。
+
+Mac に移すときは同じ `dpt tick` を launchd から 5 分ごとに呼べば動きます。AWS に移すときも同じです。
+
+### プランで動かすときの注意
+- Claude Code のヘッドレス実行はプランの使用量（5 時間ごと・週ごとの上限、チャットと共有）から消費します。
+  使用量は Claude Code で `/usage` か `/status` で確認できます。
+- Max に付く月額の API クレジットは、Console の API キーで `claude -p` を動かしたときに使われる別枠です。
+  プランのログインで動かす場合は使われません。
+- 規約上、プランの利用上限は「通常の個人利用」を前提にしています。自分の検証用に自分の PC で回す範囲にとどめ、
+  他人に提供するサービスにする場合は API キーに切り替えます。
+- 判断 1 件あたりの API 換算額（`api_equiv_usd`）を台帳に残すので、AWS + API キーに移すときの費用見積もりに使えます。
+
+## 将来: ニュース起点の判断（ステップ 2）
+開示だけでなく、ニュースをきっかけに判断する流れを後から追加します。保有銘柄と監視銘柄のニュースを定期的に検索し、
+材料になりそうなものだけ判断させる想定です。詳細は設計ドキュメントを参照。
+
+## AWS（Lightsail）への構築（保留中）
+
+> いまは上の PC 版で検証中です。費用の見通しが立ったらこちらに移します。
 
 AWS のリソースは [AWS SAM](https://docs.aws.amazon.com/serverless-application-model/) のテンプレート
 `infra/template.yaml` で管理します。作られるのは次のとおりです。

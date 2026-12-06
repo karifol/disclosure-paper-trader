@@ -181,3 +181,44 @@ def test_context_drops_future_data(settings, db, market, clock):
     ctx = t.build_context(CODE, date(2026, 12, 3))
     assert [f["Sales"] for f in ctx["financial_summaries"]] == [1]
     assert [p["Date"] for p in ctx["daily_prices"]] == ["2026-12-03"]
+
+
+def test_disclosure_found_after_cutoff_is_missed(settings, db, market, clock):
+    # Disclosed Thursday 15:30; the PC only comes back Friday 10:00, after Friday's open.
+    market.disclosures["2026-12-03"] = [disclosure("L", "業績予想の上方修正")]
+    clock.set(2026, 12, 4, 10, 0)
+    t = make_trader(settings, db, market, clock)
+    t.db.set("last_watch_date", "2026-12-03")
+    t.watch()
+    assert t.decide_pending() == 0
+    row = db.conn.execute("SELECT processed, error FROM disclosures WHERE disc_no='L'").fetchone()
+    assert row["processed"] == -3 and "missed" in row["error"]
+    assert not db.has_ref("decision", "L:stub:v1")
+
+
+def test_orders_after_the_open_are_a_missed_session(settings, db, market, clock):
+    seed_decision(settings, db, market, clock)
+    clock.set(2026, 12, 4, 9, 30)               # PC was off at 08:00
+    assert t_orders(settings, db, market, clock, date(2026, 12, 4)) == []
+    assert db.has_ref("missed_session", "2026-12-04")
+
+
+def t_orders(settings, db, market, clock, d):
+    return make_trader(settings, db, market, clock).place_orders(d)
+
+
+def test_tick_runs_whatever_is_due(settings, db, market, clock):
+    market.disclosures["2026-12-03"] = [disclosure("T", "業績予想の上方修正")]
+    market.add_bar("2026-12-03", CODE, 995, 1000)
+    t = make_trader(settings, db, market, clock)
+    out = t.tick()                               # Thu 16:00: watch + decide
+    assert out["decisions"] == 1 and out["orders"] == []
+    clock.set(2026, 12, 4, 8, 5)                 # Fri 08:05: orders
+    assert [o["code"] for o in t.tick()["orders"]] == [CODE]
+    clock.set(2026, 12, 4, 19, 0)                # Fri 19:00: bars not out yet -> nothing
+    assert t.tick()["eod"] == []
+    market.add_bar("2026-12-04", CODE, 1010, 1020)
+    clock.set(2026, 12, 7, 12, 0)                # Mon noon: catches up Friday's fill
+    eod = t.tick()["eod"]
+    assert [r["date"] for r in eod] == ["2026-12-04"]
+    assert replay(db, settings.initial_cash).positions[CODE].qty == 800

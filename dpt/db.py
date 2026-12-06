@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS disclosures (
     selected     INTEGER NOT NULL DEFAULT 0,
     pdf_path     TEXT,
     pdf_sha256   TEXT,
-    processed    INTEGER NOT NULL DEFAULT 0,   -- 0 pending, 1 decided, -1 gave up, -2 budget skip
+    processed    INTEGER NOT NULL DEFAULT 0,   -- 0 pending, 1 decided, -1 gave up, -2 budget skip, -3 missed
     attempts     INTEGER NOT NULL DEFAULT 0,
     error        TEXT
 );
