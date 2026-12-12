@@ -5,3 +5,5 @@ __pycache__/
 data/
 *.sqlite3*
 .env
+research/cache/
+research/results/
